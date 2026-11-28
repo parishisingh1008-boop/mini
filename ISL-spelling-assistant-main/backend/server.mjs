@@ -1,0 +1,441 @@
+
+import express from 'express';
+import { MongoClient } from 'mongodb';
+import {
+  readFile,
+  writeFile,
+  mkdir,
+  rename
+} from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+
+import { suggestions } from '../shared/core.mjs';
+
+const app = express();
+
+app.use(express.json({ limit: '2mb' }));
+
+// --------------------------------------------------
+// STORAGE CONFIGURATION
+// --------------------------------------------------
+
+const mode = process.env.STORAGE || 'json';
+
+let db;
+let client;
+
+let local = {
+  vocabulary: [],
+  history: [],
+  practice: []
+};
+
+await mkdir('data', { recursive: true });
+
+// MongoDB connection
+if (mode === 'mongo') {
+  client = new MongoClient(
+    process.env.MONGO_URI || 'mongodb://127.0.0.1:27017',
+    { serverSelectionTimeoutMS: 5000 }
+  );
+
+  await client.connect();
+
+  db = client.db('isl_spelling');
+
+  await db.collection('vocabulary').createIndex(
+    { word: 1 },
+    { unique: true }
+  );
+
+  console.log('MongoDB connected.');
+} else {
+  try {
+    local = JSON.parse(
+      await readFile('data/demo.json', 'utf8')
+    );
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+
+  console.log('Using local JSON storage.');
+}
+
+// --------------------------------------------------
+// LOCAL STORAGE QUEUE
+// --------------------------------------------------
+
+let queue = Promise.resolve();
+
+function mutate(fn) {
+  const task = queue.then(async () => {
+    const result = await fn();
+
+    if (!db) {
+      await writeFile(
+        'data/demo.tmp',
+        JSON.stringify(local, null, 2)
+      );
+
+      await rename(
+        'data/demo.tmp',
+        'data/demo.json'
+      );
+    }
+
+    return result;
+  });
+
+  queue = task.catch(() => {});
+
+  return task;
+}
+
+// --------------------------------------------------
+// DATABASE LIST FUNCTION
+// --------------------------------------------------
+
+const list = async collection => {
+  if (db) {
+    return db.collection(collection)
+      .find({}, { projection: { _id: 0 } })
+      .sort({ createdAt: -1 })
+      .limit(500)
+      .toArray();
+  }
+
+  return [...local[collection]]
+    .reverse()
+    .slice(0, 500);
+};
+
+// --------------------------------------------------
+// DEFAULT VOCABULARY
+// --------------------------------------------------
+
+const words = `
+COVID HELLO HELP HOSPITAL INDIA INDIAN
+LANGUAGE SIGN SCHOOL COLLEGE COMPUTER
+SCIENCE STUDENT PROJECT THANKS THANK YOU
+PLEASE WATER FOOD DOCTOR EMERGENCY
+FAMILY FRIEND GOOD MORNING NAME WORLD
+WELCOME ACCESSIBLE SPELL SPELLING TEST
+BOOK LETTER LEARN
+`.trim().split(/\s+/);
+
+// --------------------------------------------------
+// MACHINE LEARNING SERVICE
+// --------------------------------------------------
+
+const ml =
+  process.env.ML_URL || 'http://127.0.0.1:8000';
+
+async function callML(path, body) {
+  const r = await fetch(ml + path, {
+    method: body ? 'POST' : 'GET',
+
+    headers: {
+      'Content-Type': 'application/json'
+    },
+
+    body: body
+      ? JSON.stringify(body)
+      : undefined,
+
+    // Training needs more time than frame capture.
+    signal: AbortSignal.timeout(
+      path === '/train' ? 300000 : 20000
+    )
+  });
+
+  const raw = await r.text();
+
+  let j;
+
+  try {
+    j = JSON.parse(raw);
+  } catch {
+    throw new Error(
+      raw || 'Invalid response from ML service'
+    );
+  }
+
+  if (!r.ok) {
+    const detail =
+      j.detail ??
+      j.error ??
+      'ML service rejected the request';
+
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : JSON.stringify(detail);
+
+    const e = new Error(message);
+
+    e.status = r.status;
+
+    throw e;
+  }
+
+  return j;
+}
+
+// --------------------------------------------------
+// HEALTH CHECK
+// --------------------------------------------------
+
+app.get('/api/health', async (req, res, next) => {
+  try {
+    let recognition;
+
+    try {
+      recognition = await callML('/health');
+    } catch (e) {
+      console.error('ML health check:', e.message);
+
+      recognition = {
+        available: false,
+        model: false
+      };
+    }
+
+    res.json({
+      storage: mode,
+      recognition
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// --------------------------------------------------
+// WORD SUGGESTIONS
+// --------------------------------------------------
+
+app.get('/api/suggestions', async (req, res, next) => {
+  try {
+    const query = String(req.query.q || '')
+      .slice(0, 64);
+
+    const vocabulary = await list('vocabulary');
+
+    res.json(
+      suggestions(
+        query,
+        [
+          ...words,
+          ...vocabulary.map(x => x.word)
+        ]
+      )
+    );
+  } catch (e) {
+    next(e);
+  }
+});
+
+// --------------------------------------------------
+// VOCABULARY, HISTORY AND PRACTICE APIs
+// --------------------------------------------------
+
+for (const collection of [
+  'vocabulary',
+  'history',
+  'practice'
+]) {
+
+  // GET records
+  app.get(
+    '/api/' + collection,
+    async (req, res, next) => {
+      try {
+        res.json(await list(collection));
+      } catch (e) {
+        next(e);
+      }
+    }
+  );
+
+  // POST records
+  app.post(
+    '/api/' + collection,
+    async (req, res, next) => {
+      try {
+        const b = req.body || {};
+
+        let doc = {
+          id: randomUUID(),
+          createdAt: new Date().toISOString()
+        };
+
+        if (collection === 'vocabulary') {
+          const word = String(b.word || '')
+            .trim()
+            .toUpperCase();
+
+          if (!/^[A-Z][A-Z ]{0,63}$/.test(word)) {
+            return res.status(400).json({
+              error: 'Use 1–64 English letters/spaces.'
+            });
+          }
+
+          doc = {
+            ...doc,
+            word
+          };
+        }
+
+        if (collection === 'history') {
+          const text = String(b.text || '').trim();
+
+          if (!text || text.length > 2000) {
+            return res.status(400).json({
+              error: 'Enter 1–2000 characters.'
+            });
+          }
+
+          doc = {
+            ...doc,
+            text
+          };
+        }
+
+        if (collection === 'practice') {
+          if (
+            !/^[A-Z]$/.test(b.target) ||
+            !String(b.predicted || '')
+          ) {
+            return res.status(400).json({
+              error: 'Target and prediction required'
+            });
+          }
+
+          doc = {
+            ...doc,
+            target: b.target,
+            predicted: String(b.predicted).slice(0, 64),
+            correct: b.target === b.predicted
+          };
+        }
+
+        await mutate(async () => {
+          if (db) {
+            if (collection === 'vocabulary') {
+              await db.collection(collection).updateOne(
+                { word: doc.word },
+                { $setOnInsert: doc },
+                { upsert: true }
+              );
+            } else {
+              await db.collection(collection).insertOne(doc);
+            }
+          } else {
+            if (
+              collection !== 'vocabulary' ||
+              !local[collection].some(
+                x => x.word === doc.word
+              )
+            ) {
+              local[collection].push(doc);
+            }
+          }
+        });
+
+        res.status(201).json(doc);
+
+      } catch (e) {
+        next(e);
+      }
+    }
+  );
+
+  // DELETE records
+  app.delete(
+    '/api/' + collection + '/:id',
+    async (req, res, next) => {
+      try {
+        await mutate(async () => {
+          if (db) {
+            await db.collection(collection).deleteOne({
+              id: req.params.id
+            });
+          } else {
+            local[collection] =
+              local[collection].filter(
+                x => x.id !== req.params.id
+              );
+          }
+        });
+
+        res.json({ ok: true });
+
+      } catch (e) {
+        next(e);
+      }
+    }
+  );
+}
+
+// --------------------------------------------------
+// MACHINE LEARNING ROUTES
+// --------------------------------------------------
+
+for (const path of [
+  'frame',
+  'sample',
+  'train'
+]) {
+
+  app.post(
+    '/api/' + path,
+    async (req, res, next) => {
+      try {
+        const result = await callML(
+          '/' + path,
+          req.body
+        );
+
+        res.json(result);
+
+      } catch (e) {
+        console.error(
+          `ML ${path} error:`,
+          e.stack || e
+        );
+
+        next(e);
+      }
+    }
+  );
+}
+
+// --------------------------------------------------
+// FRONTEND STATIC FILES
+// --------------------------------------------------
+
+app.use(express.static('dist'));
+
+// --------------------------------------------------
+// ERROR HANDLING
+// --------------------------------------------------
+
+app.use((err, req, res, next) => {
+  console.error(
+    'Backend error:',
+    err.stack || err
+  );
+
+  res.status(err.status || 503).json({
+    error: err.message || 'Unexpected backend error'
+  });
+});
+
+// --------------------------------------------------
+// START SERVER
+// --------------------------------------------------
+
+app.listen(3001, '127.0.0.1', () => {
+  console.log(
+    `API ready http://127.0.0.1:3001 (${mode} storage)`
+  );
+});
