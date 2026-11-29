@@ -19,7 +19,14 @@ app.use(express.json({ limit: '2mb' }));
 // STORAGE CONFIGURATION
 // --------------------------------------------------
 
+try {
+  process.loadEnvFile();
+} catch (e) {
+  if (e.code !== 'ENOENT') throw e;
+}
+
 const mode = process.env.STORAGE || 'json';
+const mongoDbName = process.env.MONGO_DB || 'isl_spelling';
 
 let db;
 let client;
@@ -41,7 +48,7 @@ if (mode === 'mongo') {
 
   await client.connect();
 
-  db = client.db('isl_spelling');
+  db = client.db(mongoDbName);
 
   await db.collection('vocabulary').createIndex(
     { word: 1 },
@@ -379,6 +386,16 @@ for (const collection of [
 // --------------------------------------------------
 // MACHINE LEARNING ROUTES
 // --------------------------------------------------
+
+app.get('/api/dataset', async (req, res, next) => {
+  try {
+    const result = await callML('/dataset');
+    res.json(result);
+  } catch (e) {
+    console.error('ML dataset error:', e.stack || e);
+    next(e);
+  }
+});
 
 for (const path of [
   'frame',

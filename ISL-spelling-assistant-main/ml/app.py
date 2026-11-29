@@ -19,7 +19,8 @@ from train import (
     SEQUENCE_LENGTH,
     FEATURE_COUNT,
     STORAGE,
-    save_sequence
+    save_sequence,
+    get_dataset_stats
 )
 
 
@@ -187,6 +188,17 @@ def health():
         "feature_count": FEATURE_COUNT,
         "labels": labels
     }
+
+
+@app.get("/dataset")
+def dataset_stats():
+    try:
+        return get_dataset_stats()
+    except Exception as e:
+        raise HTTPException(
+            503,
+            "Could not load dataset stats: " + str(e)
+        )
 
 
 # --------------------------------------------------

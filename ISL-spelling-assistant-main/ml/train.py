@@ -1,6 +1,8 @@
 
 import os
 import json
+import hashlib
+from collections import Counter
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -16,7 +18,26 @@ from sklearn.metrics import (
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data" / "sequences.jsonl"
+SAMPLES_DATA = ROOT / "data" / "samples.jsonl"
 MODELS = ROOT / "ml" / "models"
+
+
+def _load_env():
+    env_path = ROOT / ".env"
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+_load_env()
 
 SEQUENCE_LENGTH = 30
 FEATURE_COUNT = 128
@@ -26,18 +47,30 @@ MONGO_URI = os.getenv(
     "MONGO_URI",
     "mongodb://127.0.0.1:27017"
 )
+MONGO_DB = os.getenv("MONGO_DB", "isl_spelling")
 
 mongo_client = None
+mongo_db = None
 mongo_collection = None
+mongo_samples_collection = None
 
 
-def get_collection():
-    global mongo_client, mongo_collection
+def compute_hash(payload):
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def get_db():
+    global mongo_client, mongo_db
 
     if STORAGE != "mongo":
         return None
 
-    if mongo_collection is None:
+    if mongo_db is None:
         try:
             mongo_client = MongoClient(
                 MONGO_URI,
@@ -46,32 +79,131 @@ def get_collection():
 
             mongo_client.admin.command("ping")
 
-            db = mongo_client["isl_spelling"]
-            mongo_collection = db["gesture_sequences"]
-
-            mongo_collection.create_index(
-                [("label", 1), ("session", 1)]
-            )
-
-            mongo_collection.create_index("createdAt")
+            mongo_db = mongo_client[MONGO_DB]
 
         except Exception as e:
             raise RuntimeError(
                 "Cannot connect to MongoDB: " + str(e)
             )
 
+    return mongo_db
+
+
+def get_collection():
+    global mongo_collection
+
+    if STORAGE != "mongo":
+        return None
+
+    if mongo_collection is None:
+        db = get_db()
+        mongo_collection = db["gesture_sequences"]
+
+        mongo_collection.create_index(
+            [("label", 1), ("session", 1)]
+        )
+        mongo_collection.create_index("createdAt")
+        mongo_collection.create_index(
+            "sampleHash",
+            unique=True,
+            sparse=True
+        )
+
     return mongo_collection
 
 
+def get_samples_collection():
+    global mongo_samples_collection
+
+    if STORAGE != "mongo":
+        return None
+
+    if mongo_samples_collection is None:
+        db = get_db()
+        mongo_samples_collection = db["gesture_samples"]
+
+        mongo_samples_collection.create_index(
+            [("label", 1), ("session", 1)]
+        )
+        mongo_samples_collection.create_index("createdAt")
+        mongo_samples_collection.create_index(
+            "sampleHash",
+            unique=True,
+            sparse=True
+        )
+
+    return mongo_samples_collection
+
+
 def save_sequence(record):
+    doc = dict(record)
+    doc.setdefault(
+        "createdAt",
+        datetime.now(timezone.utc).isoformat()
+    )
+
     if STORAGE == "mongo":
+        doc.setdefault(
+            "sampleHash",
+            compute_hash({
+                "label": doc["label"],
+                "session": doc["session"],
+                "sequence": doc["sequence"]
+            })
+        )
         collection = get_collection()
-        collection.insert_one(record)
+        collection.update_one(
+            {"sampleHash": doc["sampleHash"]},
+            {"$setOnInsert": doc},
+            upsert=True
+        )
     else:
         DATA.parent.mkdir(parents=True, exist_ok=True)
 
         with DATA.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+            f.write(json.dumps(doc) + "\n")
+
+
+def get_dataset_stats():
+    if STORAGE == "mongo":
+        seq_rows = list(
+            get_collection().find(
+                {},
+                {"_id": 0, "label": 1, "session": 1}
+            )
+        )
+        sample_rows = list(
+            get_samples_collection().find(
+                {},
+                {"_id": 0, "label": 1, "session": 1}
+            )
+        )
+    else:
+        seq_rows = [
+            json.loads(line)
+            for line in DATA.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ] if DATA.exists() else []
+        sample_rows = [
+            json.loads(line)
+            for line in SAMPLES_DATA.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ] if SAMPLES_DATA.exists() else []
+
+    return {
+        "storage": STORAGE,
+        "database": MONGO_DB if STORAGE == "mongo" else None,
+        "sequences": {
+            "count": len(seq_rows),
+            "labels": dict(sorted(Counter(r["label"] for r in seq_rows).items())),
+            "sessions": dict(sorted(Counter(r["session"] for r in seq_rows).items()))
+        },
+        "gestures": {
+            "count": len(sample_rows),
+            "labels": dict(sorted(Counter(r["label"] for r in sample_rows).items())),
+            "sessions": dict(sorted(Counter(r["session"] for r in sample_rows).items()))
+        }
+    }
 
 
 def load_dataset():
