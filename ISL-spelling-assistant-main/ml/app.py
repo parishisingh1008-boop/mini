@@ -126,6 +126,14 @@ class Frame(BaseModel):
     sequence: list[list[float]] | None = None
 
 
+class SequencePredict(BaseModel):
+
+    sequence: list[list[float]] = Field(
+        min_length=SEQUENCE_LENGTH,
+        max_length=SEQUENCE_LENGTH
+    )
+
+
 class Sample(BaseModel):
 
     sequence: list[list[float]] = Field(
@@ -141,6 +149,31 @@ class Sample(BaseModel):
         min_length=1,
         max_length=100
     )
+
+    variant: str = Field(
+        default="ordinary",
+        pattern=r"^(ordinary|reversed)$"
+    )
+
+    palmDirection: str = Field(
+        default="",
+        max_length=120
+    )
+
+    fingerPosition: str = Field(
+        default="",
+        max_length=120
+    )
+
+    twoHandContact: str = Field(
+        default="",
+        max_length=120
+    )
+
+
+class MaskFrame(BaseModel):
+
+    image: str = Field(max_length=1800000)
 
 
 # --------------------------------------------------
@@ -363,6 +396,36 @@ def frame(body: Frame):
     return prediction
 
 
+@app.post("/predict")
+def predict_sequence(body: SequencePredict):
+
+    if model is None:
+
+        raise HTTPException(
+            400,
+            "Train the LSTM model first."
+        )
+
+    sequence = validate_sequence(
+        body.sequence
+    )
+
+    with lock:
+
+        scores = model.predict(
+            np.expand_dims(sequence, axis=0),
+            verbose=0
+        )[0]
+
+    index = int(np.argmax(scores))
+
+    return {
+        "label": labels[index],
+        "confidence": float(scores[index]),
+        "model": True
+    }
+
+
 # --------------------------------------------------
 # SAVE TRAINING SEQUENCE
 # --------------------------------------------------
@@ -380,7 +443,15 @@ def sample(body: Sample):
 
         "label": body.label,
 
-        "session": body.session
+        "session": body.session,
+
+        "variant": body.variant,
+
+        "palmDirection": body.palmDirection.strip(),
+
+        "fingerPosition": body.fingerPosition.strip(),
+
+        "twoHandContact": body.twoHandContact.strip()
 
     }
 
@@ -415,6 +486,54 @@ def sample(body: Sample):
         "frames": SEQUENCE_LENGTH,
 
         "storage": STORAGE
+
+    }
+
+
+# --------------------------------------------------
+# DIGITAL MASKING (180-DEGREE FRAME ROTATION)
+# --------------------------------------------------
+
+@app.post("/mask")
+def mask_frame(body: MaskFrame):
+
+    encoded = body.image.split(",", 1)[-1]
+
+    try:
+
+        raw = base64.b64decode(encoded)
+
+        arr = np.frombuffer(raw, np.uint8)
+
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+    except Exception:
+
+        img = None
+
+    if img is None:
+
+        raise HTTPException(400, "Invalid image frame")
+
+    rotated = cv2.rotate(img, cv2.ROTATE_180)
+
+    ok, buf = cv2.imencode(
+        ".jpg",
+        rotated,
+        [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+    )
+
+    if not ok:
+
+        raise HTTPException(500, "Could not encode masked frame")
+
+    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    return {
+
+        "rotated180": True,
+
+        "maskedImage": "data:image/jpeg;base64," + b64
 
     }
 

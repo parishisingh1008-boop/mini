@@ -54,10 +54,18 @@ function App() {
   const [target, setTarget] = useState('A');
   const [label, setLabel] = useState('A');
   const [session, setSession] = useState('signer1-session1');
+  const [variant, setVariant] = useState('ordinary');
+  const [palmDirection, setPalmDirection] = useState('');
+  const [fingerPosition, setFingerPosition] = useState('');
+  const [twoHandContact, setTwoHandContact] = useState('');
   const [samples, setSamples] = useState(0);
   const [seqLen, setSeqLen] = useState(0);
   const [report, setReport] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [maskWord, setMaskWord] = useState('BELL');
+  const [maskConfirmed, setMaskConfirmed] = useState(false);
+  const [maskedFrames, setMaskedFrames] = useState([]);
+  const [transmissions, setTransmissions] = useState([]);
 
   const video = useRef();
   const canvas = useRef();
@@ -87,17 +95,19 @@ function App() {
   };
 
   async function refresh() {
-    const [h, v, hi, p] = await Promise.all([
+    const [h, v, hi, p, tr] = await Promise.all([
       api('health'),
       api('vocabulary'),
       api('history'),
-      api('practice')
+      api('practice'),
+      api('transmissions')
     ]);
 
     setStatus(h);
     setVocab(v);
     setHistory(hi);
     setPractice(p);
+    setTransmissions(tr);
   }
 
   useEffect(() => {
@@ -269,15 +279,24 @@ async function tick() {
 
     setSeqLen(sequence.current.length);
 
-    // Recognition only after a trained model is available and hands are visible.
-    if (hasFeatures && p.model && sequence.current.length === 30) {
-      const prediction = await api('frame', {
+    if (!p.hands?.length || sequence.current.length < 30) {
+      gate.current.update(
+        null,
+        0,
+        performance.now(),
+        prefs.current.threshold
+      );
+    }
+
+    // Recognition only after a trained model is available.
+    if (p.model && p.hands?.length && sequence.current.length === 30) {
+      const prediction = await api('predict', {
         sequence: [...sequence.current]
       });
 
       if (!live.current) return;
 
-      setPred(prediction);
+      setPred({ ...p, ...prediction });
 
       const accepted = gate.current.update(
         prediction.label,
@@ -329,7 +348,11 @@ async function tick() {
       await api('sample', {
         sequence: [...sequence.current],
         label: label.toUpperCase().trim(),
-        session: session.trim()
+        session: session.trim(),
+        variant,
+        palmDirection: palmDirection.trim(),
+        fingerPosition: fingerPosition.trim(),
+        twoHandContact: twoHandContact.trim()
       });
 
       setSamples(n => n + 1);
@@ -354,6 +377,63 @@ async function tick() {
     });
 
     setBusy(false);
+  }
+
+  async function captureMaskedFrame() {
+    await safe(async () => {
+      if (!maskConfirmed || !maskWord) {
+        throw Error('Confirm the word first.');
+      }
+
+      if (!running) {
+        throw Error('Start the camera first.');
+      }
+
+      if (maskedFrames.length >= maskWord.length) {
+        throw Error('All letters already captured. Transmit or reset.');
+      }
+
+      const v = video.current;
+      const c = canvas.current;
+      c.width = 480;
+      c.height = 360;
+      c.getContext('2d').drawImage(v, 0, 0, 480, 360);
+      const image = c.toDataURL('image/jpeg', 0.72);
+
+      const res = await api('mask', { image });
+      const idx = maskedFrames.length;
+
+      setMaskedFrames(prev => [
+        ...prev,
+        {
+          index: idx + 1,
+          letter: maskWord[idx],
+          rotated180: Boolean(res.rotated180),
+          maskedImage: res.maskedImage
+        }
+      ]);
+
+      notify(`Frame ${idx + 1}/${maskWord.length} (${maskWord[idx]}) rotated 180° and queued.`);
+    });
+  }
+
+  async function transmitMasked() {
+    await safe(async () => {
+      if (!maskConfirmed || maskedFrames.length !== maskWord.length) {
+        throw Error('Capture a 180° masked frame for every letter first.');
+      }
+
+      await api('transmissions', {
+        word: maskWord,
+        confirmed: true,
+        frames: maskedFrames
+      });
+
+      setMaskedFrames([]);
+      setMaskConfirmed(false);
+      await refresh();
+      notify(`Transmitted ${maskWord} (${maskWord.length} masked frames in order).`);
+    });
   }
 
   async function addWord(value = word) {
@@ -387,7 +467,7 @@ async function tick() {
         <div className="eyebrow">ISL SPELLING ASSISTANT</div>
 
         <nav>
-          {['Studio', 'Vocabulary', 'History', 'Practice', 'Training'].map((x, i) => (
+          {['Studio', 'Vocabulary', 'History', 'Practice', 'Training', 'Masking'].map((x, i) => (
             <button
               className={tab === x ? 'active' : ''}
               key={x}
@@ -396,7 +476,7 @@ async function tick() {
                 setTab(x);
               }}
             >
-              <span>{['◈', '▦', '◷', '◎', '⚙'][i]}</span>
+              <span>{['◈', '▦', '◷', '◎', '⚙', '⇄'][i]}</span>
               {x}
             </button>
           ))}
@@ -421,6 +501,8 @@ async function tick() {
                 ? 'Your hands. Your words.'
                 : tab === 'Training'
                 ? 'Teach it your signs.'
+                : tab === 'Masking'
+                ? 'Digital masking baseline.'
                 : tab === 'Practice'
                 ? 'A little practice, every day.'
                 : tab === 'Vocabulary'
@@ -454,7 +536,7 @@ async function tick() {
           <button onClick={() => safe(refresh)}>Refresh status</button>
         </div>
 
-        <div className={['Studio', 'Practice', 'Training'].includes(tab) ? 'workspace' : 'hidden'}>
+        <div className={['Studio', 'Practice', 'Training', 'Masking'].includes(tab) ? 'workspace' : 'hidden'}>
           <section className="card camera-card">
             <div className="card-head">
               <h2>Live capture</h2>
@@ -651,6 +733,47 @@ async function tick() {
               />
             </label>
 
+            <label>
+              Gesture variant (Milestone 1)
+              <select
+                value={variant}
+                onChange={e => setVariant(e.target.value)}
+              >
+                <option value="ordinary">Ordinary</option>
+                <option value="reversed">Physically reversed</option>
+              </select>
+            </label>
+
+            <label>
+              Palm direction
+              <input
+                placeholder="e.g. Facing camera / Away / Inward"
+                value={palmDirection}
+                maxLength={120}
+                onChange={e => setPalmDirection(e.target.value)}
+              />
+            </label>
+
+            <label>
+              Finger position
+              <input
+                placeholder="e.g. Index up, thumb out"
+                value={fingerPosition}
+                maxLength={120}
+                onChange={e => setFingerPosition(e.target.value)}
+              />
+            </label>
+
+            <label>
+              Two-hand contact
+              <input
+                placeholder="e.g. Fingertips touching / Single hand"
+                value={twoHandContact}
+                maxLength={120}
+                onChange={e => setTwoHandContact(e.target.value)}
+              />
+            </label>
+
             <p className="hint">
               Use a new ID for each independently recorded session.
               Record every label in at least five sessions.
@@ -694,6 +817,119 @@ async function tick() {
 
                 <pre>{JSON.stringify(report, null, 2)}</pre>
               </>
+            )}
+          </section>
+
+          <section className={'card ' + (tab === 'Masking' ? '' : 'hidden')}>
+            <h2>Digital masking (180° rotation)</h2>
+
+            <p className="hint">
+              Confirm the word, capture each letter in order rotated 180°, then transmit.
+            </p>
+
+            <label>
+              Word to encode &amp; mask (A–Z)
+              <div className="row">
+                <input
+                  value={maskWord}
+                  disabled={maskConfirmed}
+                  maxLength={32}
+                  placeholder="e.g. BELL"
+                  onChange={e =>
+                    setMaskWord(e.target.value.toUpperCase().replace(/[^A-Z]/g, ''))
+                  }
+                />
+                {!maskConfirmed ? (
+                  <button
+                    className="primary"
+                    disabled={!maskWord}
+                    onClick={() => {
+                      setMaskedFrames([]);
+                      setMaskConfirmed(true);
+                      notify(`Confirmed "${maskWord}". Capture ${maskWord.length} frames in order.`);
+                    }}
+                  >
+                    Confirm word
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => {
+                      setMaskConfirmed(false);
+                      setMaskedFrames([]);
+                    }}
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            </label>
+
+            {maskConfirmed && (
+              <>
+                <p>
+                  Progress: <b>{maskedFrames.length}</b> / {maskWord.length}
+                  {maskedFrames.length < maskWord.length && (
+                    <> · Next letter: <b>{maskWord[maskedFrames.length]}</b></>
+                  )}
+                </p>
+
+                <div className="row wrap">
+                  <button
+                    className="primary"
+                    disabled={!running || maskedFrames.length >= maskWord.length}
+                    onClick={captureMaskedFrame}
+                  >
+                    Capture &amp; rotate 180° ({maskedFrames.length < maskWord.length
+                      ? `${maskedFrames.length + 1}: ${maskWord[maskedFrames.length]}`
+                      : 'Complete'})
+                  </button>
+
+                  <button
+                    disabled={maskedFrames.length !== maskWord.length}
+                    onClick={transmitMasked}
+                  >
+                    Transmit frames in order
+                  </button>
+                </div>
+
+                {maskedFrames.length > 0 && (
+                  <div className="mask-strip">
+                    {maskedFrames.map(f => (
+                      <div className="mask-tile" key={f.index}>
+                        <img src={f.maskedImage} alt={`Frame ${f.index} (${f.letter})`} />
+                        <span>{f.index} · {f.letter} (180°)</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+
+            <div className="divider" />
+            <h3>Transmitted masked sequences ({transmissions.length})</h3>
+            {transmissions.length === 0 ? (
+              <p className="hint">No masked transmissions yet.</p>
+            ) : (
+              transmissions.map(t => (
+                <div className="entry" key={t.id}>
+                  <div>
+                    <b>{t.word}</b> · {t.frames?.length || 0} frames (180°)
+                    <div className="muted">
+                      {new Date(t.createdAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() =>
+                      safe(async () => {
+                        await api('transmissions/' + t.id, null, 'DELETE');
+                        await refresh();
+                      })
+                    }
+                  >
+                    Delete
+                  </button>
+                </div>
+              ))
             )}
           </section>
         </div>

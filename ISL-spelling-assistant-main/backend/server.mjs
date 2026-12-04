@@ -13,7 +13,7 @@ import { suggestions } from '../shared/core.mjs';
 
 const app = express();
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 // --------------------------------------------------
 // STORAGE CONFIGURATION
@@ -34,7 +34,8 @@ let client;
 let local = {
   vocabulary: [],
   history: [],
-  practice: []
+  practice: [],
+  transmissions: []
 };
 
 await mkdir('data', { recursive: true });
@@ -344,7 +345,8 @@ app.get('/api/suggestions', async (req, res, next) => {
 for (const collection of [
   'vocabulary',
   'history',
-  'practice'
+  'practice',
+  'transmissions'
 ]) {
 
   // GET records
@@ -418,6 +420,52 @@ for (const collection of [
             target: b.target,
             predicted: String(b.predicted).slice(0, 64),
             correct: b.target === b.predicted
+          };
+        }
+
+        if (collection === 'transmissions') {
+          const word = String(b.word || '')
+            .trim()
+            .toUpperCase();
+
+          if (!/^[A-Z]{1,32}$/.test(word)) {
+            return res.status(400).json({
+              error: 'Confirm a 1–32 letter word (A–Z).'
+            });
+          }
+
+          if (b.confirmed !== true) {
+            return res.status(400).json({
+              error: 'Confirm the word before transmitting.'
+            });
+          }
+
+          const rawFrames = Array.isArray(b.frames) ? b.frames : [];
+
+          if (!rawFrames.length || rawFrames.length !== word.length) {
+            return res.status(400).json({
+              error: 'Capture one 180° masked frame per letter in order.'
+            });
+          }
+
+          const frames = rawFrames.map((f, i) => ({
+            index: i + 1,
+            letter: word[i],
+            rotated180: Boolean(f?.rotated180),
+            maskedImage: String(f?.maskedImage || '')
+          }));
+
+          if (frames.some(f => !f.rotated180 || !f.maskedImage.startsWith('data:image/'))) {
+            return res.status(400).json({
+              error: 'All frames must be 180°-rotated images.'
+            });
+          }
+
+          doc = {
+            ...doc,
+            word,
+            confirmed: true,
+            frames
           };
         }
 
@@ -495,8 +543,10 @@ app.get('/api/dataset', async (req, res, next) => {
 
 for (const path of [
   'frame',
+  'predict',
   'sample',
-  'train'
+  'train',
+  'mask'
 ]) {
 
   app.post(
