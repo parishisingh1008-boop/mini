@@ -105,6 +105,14 @@ function App() {
     return stop;
   }, []);
 
+  useEffect(() => {
+    if (!status || status.recognition?.available) return;
+    const t = setInterval(() => {
+      api('health').then(setStatus).catch(() => {});
+    }, 3000);
+    return () => clearInterval(t);
+  }, [status?.recognition?.available]);
+
   const current = text.trimEnd().split(/\s+/).pop() || '';
 
   useEffect(() => {
@@ -131,7 +139,11 @@ function App() {
 
   function insert(letter) {
     edit(old => old + letter);
-    notify('Accepted ' + letter + '. Release hands for the next letter.');
+    notify(
+      'Accepted ' +
+        letter +
+        '. Sign the next letter, or release hands to repeat.'
+    );
   }
 
   function stop() {
@@ -192,6 +204,7 @@ console.log(
 
 async function tick() {
   if (!live.current) return;
+  const startedAt = performance.now();
 
   try {
     const c = canvas.current;
@@ -201,7 +214,7 @@ async function tick() {
       video.current.readyState < 2 ||
       video.current.videoWidth === 0
     ) {
-      timer.current = setTimeout(tick, 140);
+      timer.current = setTimeout(tick, 100);
       return;
     }
 
@@ -224,20 +237,16 @@ async function tick() {
 
     latest.current = p;
 
-    if (
+    const hasFeatures =
       Array.isArray(p.features) &&
-      p.features.length === 128
-    ) {
+      p.features.length === 128;
+
+    if (hasFeatures) {
       missedFrames.current = 0;
       sequence.current = [
         ...sequence.current,
         p.features
       ].slice(-30);
-
-      console.log(
-        'Valid frames:',
-        sequence.current.length
-      );
     } else {
       missedFrames.current += 1;
 
@@ -248,23 +257,25 @@ async function tick() {
         missedFrames.current = 0;
       }
 
-      console.log(
-        'Hand not detected:',
-        p.hands?.length || 0,
-        '| missed streak:',
-        missedFrames.current
-      );
+      if (p.model) {
+        gate.current.update(
+          null,
+          0,
+          performance.now(),
+          prefs.current.threshold
+        );
+      }
     }
 
-    setPred(p);
     setSeqLen(sequence.current.length);
 
-    // Recognition only after a trained model is available.
-    if (p.model && sequence.current.length === 30) {
+    // Recognition only after a trained model is available and hands are visible.
+    if (hasFeatures && p.model && sequence.current.length === 30) {
       const prediction = await api('frame', {
-        image: c.toDataURL('image/jpeg', 0.7),
         sequence: [...sequence.current]
       });
+
+      if (!live.current) return;
 
       setPred(prediction);
 
@@ -278,6 +289,8 @@ async function tick() {
       if (accepted && prefs.current.tab === 'Studio') {
         insert(accepted);
       }
+    } else if (!p.model || sequence.current.length < 30) {
+      setPred(p);
     }
 
   } catch (e) {
@@ -287,7 +300,9 @@ async function tick() {
     return;
   }
 
-  timer.current = setTimeout(tick, 140);
+  if (!live.current) return;
+  const elapsed = performance.now() - startedAt;
+  timer.current = setTimeout(tick, Math.max(15, 65 - elapsed));
 }
 
 
@@ -432,7 +447,7 @@ async function tick() {
             Storage: <b>{status?.storage === 'mongo' ? 'MongoDB' : status ? 'Local JSON demo' : 'Connecting…'}</b>
           </span>
 
-          <span>
+          <span title={status?.recognition?.error || ''}>
             ML service: <b>{status?.recognition?.available ? 'Connected' : 'Offline'}</b>
           </span>
 
@@ -485,7 +500,9 @@ async function tick() {
                 <progress value={pred.confidence || 0} max="1" />
                 <small>
                   {pred.model
-                    ? 'LSTM sequence prediction'
+                    ? (running && seqLen < 30
+                        ? `Collecting frames (${seqLen}/30)…`
+                        : 'LSTM sequence prediction')
                     : 'Collect sequences, then train an LSTM model'}
                 </small>
               </div>
@@ -505,14 +522,15 @@ async function tick() {
             </label>
 
             <p className="hint">
-              Hold a sign for 0.7 seconds, then release both hands for at least
-              0.35 seconds. Double letters need a release between them.
+              Hold each sign for 0.7 seconds to accept it. Move smoothly to the
+              next sign for continuous fingerspelling, or release both hands for
+              at least 0.35 seconds to repeat the same letter.
             </p>
 
             {pred.label && pred.confidence < threshold && (
               <button onClick={() => {
                 insert(pred.label);
-                gate.current.locked = true;
+                gate.current.lock(pred.label);
               }}>
                 Confirm uncertain “{pred.label}”
               </button>

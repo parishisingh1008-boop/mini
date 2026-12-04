@@ -20,7 +20,7 @@ app.use(express.json({ limit: '2mb' }));
 // --------------------------------------------------
 
 try {
-  process.loadEnvFile();
+  process.loadEnvFile(new URL('../.env', import.meta.url));
 } catch (e) {
   if (e.code !== 'ENOENT') throw e;
 }
@@ -134,21 +134,32 @@ BOOK LETTER LEARN
 // MACHINE LEARNING SERVICE
 // --------------------------------------------------
 
-const ml =
-  process.env.ML_URL || 'http://127.0.0.1:8000';
+const mlUrls = process.env.ML_URL
+  ? [process.env.ML_URL.replace(/\/+$/, '')]
+  : ['http://127.0.0.1:8000', 'http://[::1]:8000'];
 
-async function callML(path, body) {
-  const r = await fetch(ml + path, {
+let activeMlUrl = mlUrls[0];
+let lastHealthError = null;
+
+function formatFetchError(err) {
+  const code = err?.cause?.code || err?.code;
+  const detail = err?.cause?.message || err?.message || 'Request failed';
+  return code && !detail.includes(code) ? `${detail} (${code})` : detail;
+}
+
+async function fetchML(baseUrl, path, body) {
+  const headers = {
+    'Content-Type': 'application/json'
+  };
+
+  if (path === '/health') {
+    headers.Connection = 'close';
+  }
+
+  const r = await fetch(baseUrl + path, {
     method: body ? 'POST' : 'GET',
-
-    headers: {
-      'Content-Type': 'application/json'
-    },
-
-    body: body
-      ? JSON.stringify(body)
-      : undefined,
-
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
     // Training needs more time than frame capture.
     signal: AbortSignal.timeout(
       path === '/train' ? 300000 : 20000
@@ -188,6 +199,47 @@ async function callML(path, body) {
   return j;
 }
 
+async function callML(path, body) {
+  const candidates = [
+    activeMlUrl,
+    ...mlUrls.filter(url => url !== activeMlUrl)
+  ];
+  const transientCodes = new Set([
+    'UND_ERR_SOCKET',
+    'ECONNRESET',
+    'EPIPE'
+  ]);
+
+  let lastError;
+
+  for (const baseUrl of candidates) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const result = await fetchML(baseUrl, path, body);
+        activeMlUrl = baseUrl;
+        return result;
+      } catch (e) {
+        if (e.status) {
+          throw e;
+        }
+
+        lastError = e;
+        const code = e?.cause?.code || e?.code;
+
+        if (attempt === 0 && transientCodes.has(code)) {
+          continue;
+        }
+
+        break;
+      }
+    }
+  }
+
+  const formatted = new Error(formatFetchError(lastError));
+  formatted.cause = lastError?.cause || lastError;
+  throw formatted;
+}
+
 // --------------------------------------------------
 // HEALTH CHECK
 // --------------------------------------------------
@@ -198,12 +250,19 @@ app.get('/api/health', async (req, res, next) => {
 
     try {
       recognition = await callML('/health');
+      lastHealthError = null;
     } catch (e) {
-      console.error('ML health check:', e.message);
+      if (lastHealthError !== e.message) {
+        console.error(
+          `ML health check failed (${e.message}). Ensure FastAPI is running at ${activeMlUrl}.`
+        );
+        lastHealthError = e.message;
+      }
 
       recognition = {
         available: false,
-        model: false
+        model: false,
+        error: e.message
       };
     }
 

@@ -1,5 +1,6 @@
 
 import base64
+import sys
 import threading
 import json
 from pathlib import Path
@@ -11,6 +12,10 @@ import tensorflow as tf
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+
+ML_DIR = Path(__file__).resolve().parent
+if str(ML_DIR) not in sys.path:
+    sys.path.insert(0, str(ML_DIR))
 
 from features import normalize
 from train import (
@@ -116,7 +121,7 @@ reload()
 
 class Frame(BaseModel):
 
-    image: str = Field(max_length=1800000)
+    image: str | None = Field(default=None, max_length=1800000)
 
     sequence: list[list[float]] | None = None
 
@@ -208,101 +213,104 @@ def dataset_stats():
 @app.post("/frame")
 def frame(body: Frame):
 
-    if detector is None:
-
-        raise HTTPException(
-            503,
-            "MediaPipe hand detector is not available. "
-            "Check ml/models/hand_landmarker.task."
-        )
-
-    # Decode camera image
-
-    try:
-
-        image_data = body.image.split(",")[-1]
-
-        raw = base64.b64decode(
-            image_data,
-            validate=True
-        )
-
-        img = cv2.imdecode(
-            np.frombuffer(raw, np.uint8),
-            cv2.IMREAD_COLOR
-        )
-
-        if img is None:
-
-            raise ValueError("Could not decode camera image.")
-
-        if img.shape[0] * img.shape[1] > 1280 * 720:
-
-            raise ValueError(
-                "Use an image at most 1280x720."
-            )
-
-    except Exception as e:
+    if body.image is None and body.sequence is None:
 
         raise HTTPException(
             400,
-            "Invalid camera image: " + str(e)
+            "Provide an image or a sequence."
         )
 
-    # Convert BGR to RGB
+    hands = []
+    features = None
 
-    rgb = cv2.cvtColor(
-        img,
-        cv2.COLOR_BGR2RGB
-    )
+    if body.image is not None:
 
-    # Detect hands
+        if detector is None:
 
-    try:
-
-        with lock:
-
-            result = detector.detect(
-                mp.Image(
-                    image_format=mp.ImageFormat.SRGB,
-                    data=rgb
-                )
+            raise HTTPException(
+                503,
+                "MediaPipe hand detector is not available. "
+                "Check ml/models/hand_landmarker.task."
             )
 
-    except Exception as e:
+        # Decode camera image
 
-        print("Hand detection error:", str(e))
+        try:
 
-        raise HTTPException(
-            500,
-            "MediaPipe detection failed: " + str(e)
+            image_data = body.image.split(",")[-1]
+
+            raw = base64.b64decode(
+                image_data,
+                validate=True
+            )
+
+            img = cv2.imdecode(
+                np.frombuffer(raw, np.uint8),
+                cv2.IMREAD_COLOR
+            )
+
+            if img is None:
+
+                raise ValueError("Could not decode camera image.")
+
+            if img.shape[0] * img.shape[1] > 1280 * 720:
+
+                raise ValueError(
+                    "Use an image at most 1280x720."
+                )
+
+        except Exception as e:
+
+            raise HTTPException(
+                400,
+                "Invalid camera image: " + str(e)
+            )
+
+        # Convert BGR to RGB
+
+        rgb = cv2.cvtColor(
+            img,
+            cv2.COLOR_BGR2RGB
         )
 
-    # Extract landmarks
+        # Detect hands
 
-    hands = [
+        try:
 
-        [
-            [p.x, p.y, p.z]
-            for p in hand
+            with lock:
+
+                result = detector.detect(
+                    mp.Image(
+                        image_format=mp.ImageFormat.SRGB,
+                        data=rgb
+                    )
+                )
+
+        except Exception as e:
+
+            print("Hand detection error:", str(e))
+
+            raise HTTPException(
+                500,
+                "MediaPipe detection failed: " + str(e)
+            )
+
+        # Extract landmarks
+
+        hands = [
+
+            [
+                [p.x, p.y, p.z]
+                for p in hand
+            ]
+
+            for hand in result.hand_landmarks
+
         ]
 
-        for hand in result.hand_landmarks
+        # Generate 128 features
 
-    ]
-
-    # Terminal diagnostics
-
-    print(
-        "Image shape:",
-        img.shape,
-        "| Detected hands:",
-        len(hands)
-    )
-
-    # Generate 128 features
-
-    features = normalize(hands)
+        features = normalize(hands)
 
     prediction = {
 
@@ -335,9 +343,11 @@ def frame(body: Frame):
 
         with lock:
 
-            scores = model.predict(
-                np.expand_dims(sequence, axis=0),
-                verbose=0
+            scores = np.asarray(
+                model(
+                    np.expand_dims(sequence, axis=0),
+                    training=False
+                )
             )[0]
 
         index = int(np.argmax(scores))
