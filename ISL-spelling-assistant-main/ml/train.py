@@ -233,6 +233,132 @@ def load_dataset():
     return rows
 
 
+def split_sessions(y, groups, labels=None):
+    """Split indices into session-disjoint (train, val, test) sets covering all labels.
+
+    Supports multiple signers recording different subsets of labels in independent
+    sessions while guaranteeing zero session overlap across splits.
+    """
+    y = np.asarray(y)
+    groups = np.asarray(groups)
+    if labels is None:
+        labels = sorted(set(y))
+    label_set = set(labels)
+
+    sessions_by_label = {
+        label: sorted(set(groups[y == label]))
+        for label in labels
+    }
+    session_counts = {}
+    for session in groups:
+        session_counts[session] = session_counts.get(session, 0) + 1
+
+    all_sessions = sorted(session_counts)
+    total = len(y)
+    targets = (0.6, 0.2, 0.2)
+
+    best_split = None
+    best_score = float("inf")
+
+    for seed in range(100):
+        trv, te = next(
+            GroupShuffleSplit(
+                n_splits=1,
+                test_size=0.2,
+                random_state=seed
+            ).split(y, y, groups)
+        )
+
+        tr0, va0 = next(
+            GroupShuffleSplit(
+                n_splits=1,
+                test_size=0.25,
+                random_state=seed
+            ).split(y[trv], y[trv], groups[trv])
+        )
+
+        tr, va = trv[tr0], trv[va0]
+
+        if all(
+            set(y[idx]) == label_set
+            for idx in (tr, va, te)
+        ):
+            score = (
+                abs(len(tr) / total - targets[0])
+                + abs(len(va) / total - targets[1])
+                + abs(len(te) / total - targets[2])
+            )
+            if score < best_score:
+                best_score = score
+                best_split = (tr, va, te)
+
+    if best_split is not None:
+        return best_split
+
+    for seed in range(200):
+        rng = np.random.default_rng(seed)
+        assigned = {}
+        split_totals = [0, 0, 0]
+
+        ordered_labels = list(labels)
+        rng.shuffle(ordered_labels)
+        ordered_labels.sort(key=lambda lbl: len(sessions_by_label[lbl]))
+
+        failed = False
+        for label in ordered_labels:
+            sess_list = sessions_by_label[label]
+            covered = {
+                assigned[s]
+                for s in sess_list
+                if s in assigned
+            }
+            missing = [k for k in (2, 1, 0) if k not in covered]
+            if not missing:
+                continue
+
+            free = [s for s in sess_list if s not in assigned]
+            if len(free) < len(missing):
+                failed = True
+                break
+
+            rng.shuffle(free)
+            for k, session in zip(missing, free):
+                assigned[session] = k
+                split_totals[k] += session_counts[session]
+
+        if failed:
+            continue
+
+        remaining = [s for s in all_sessions if s not in assigned]
+        rng.shuffle(remaining)
+        for session in remaining:
+            deficit_split = max(
+                range(3),
+                key=lambda k: targets[k] * total - split_totals[k]
+            )
+            assigned[session] = deficit_split
+            split_totals[deficit_split] += session_counts[session]
+
+        tr = np.where([assigned[g] == 0 for g in groups])[0]
+        va = np.where([assigned[g] == 1 for g in groups])[0]
+        te = np.where([assigned[g] == 2 for g in groups])[0]
+
+        if all(
+            set(y[idx]) == label_set
+            for idx in (tr, va, te)
+        ):
+            score = (
+                abs(len(tr) / total - targets[0])
+                + abs(len(va) / total - targets[1])
+                + abs(len(te) / total - targets[2])
+            )
+            if score < best_score:
+                best_score = score
+                best_split = (tr, va, te)
+
+    return best_split
+
+
 def train():
     rows = load_dataset()
 
@@ -270,34 +396,7 @@ def train():
                 "3 independent sessions."
             )
 
-    split = None
-
-    for seed in range(100):
-        trv, te = next(
-            GroupShuffleSplit(
-                n_splits=1,
-                test_size=0.2,
-                random_state=seed
-            ).split(x, y, groups)
-        )
-
-        tr0, va0 = next(
-            GroupShuffleSplit(
-                n_splits=1,
-                test_size=0.25,
-                random_state=seed
-            ).split(x[trv], y[trv], groups[trv])
-        )
-
-        tr = trv[tr0]
-        va = trv[va0]
-
-        if all(
-            set(y[idx]) == set(labels)
-            for idx in (tr, va, te)
-        ):
-            split = tr, va, te
-            break
+    split = split_sessions(y, groups, labels)
 
     if split is None:
         raise ValueError(
