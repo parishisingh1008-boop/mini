@@ -43,7 +43,13 @@ await mkdir('data', { recursive: true });
 if (mode === 'mongo') {
   client = new MongoClient(
     process.env.MONGO_URI || 'mongodb://127.0.0.1:27017',
-    { serverSelectionTimeoutMS: 5000 }
+    {
+      serverSelectionTimeoutMS: 5000,
+      maxIdleTimeMS: 30000,
+      socketTimeoutMS: 20000,
+      retryReads: true,
+      retryWrites: true
+    }
   );
 
   await client.connect();
@@ -72,11 +78,38 @@ if (mode === 'mongo') {
 // LOCAL STORAGE QUEUE
 // --------------------------------------------------
 
+const mongoRetryCodes = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'UND_ERR_SOCKET'
+]);
+
+async function withMongoRetry(fn) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      const code = e?.code || e?.cause?.code;
+      const isTransient =
+        e?.name === 'MongoNetworkError' ||
+        mongoRetryCodes.has(code) ||
+        /ECONNRESET|socket|connection/i.test(e?.message || '');
+
+      if (attempt === 0 && isTransient) {
+        continue;
+      }
+
+      throw e;
+    }
+  }
+}
+
 let queue = Promise.resolve();
 
 function mutate(fn) {
   const task = queue.then(async () => {
-    const result = await fn();
+    const result = await withMongoRetry(fn);
 
     if (!db) {
       await writeFile(
@@ -104,11 +137,13 @@ function mutate(fn) {
 
 const list = async collection => {
   if (db) {
-    return db.collection(collection)
-      .find({}, { projection: { _id: 0 } })
-      .sort({ createdAt: -1 })
-      .limit(500)
-      .toArray();
+    return withMongoRetry(() =>
+      db.collection(collection)
+        .find({}, { projection: { _id: 0 } })
+        .sort({ createdAt: -1 })
+        .limit(500)
+        .toArray()
+    );
   }
 
   return [...local[collection]]
@@ -210,7 +245,7 @@ async function callML(path, body) {
     'EPIPE'
   ]);
 
-  let lastError;
+  let primaryError;
 
   for (const baseUrl of candidates) {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -223,7 +258,9 @@ async function callML(path, body) {
           throw e;
         }
 
-        lastError = e;
+        if (!primaryError) {
+          primaryError = e;
+        }
         const code = e?.cause?.code || e?.code;
 
         if (attempt === 0 && transientCodes.has(code)) {
@@ -235,8 +272,8 @@ async function callML(path, body) {
     }
   }
 
-  const formatted = new Error(formatFetchError(lastError));
-  formatted.cause = lastError?.cause || lastError;
+  const formatted = new Error(formatFetchError(primaryError));
+  formatted.cause = primaryError?.cause || primaryError;
   throw formatted;
 }
 
